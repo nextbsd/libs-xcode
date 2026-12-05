@@ -23,6 +23,7 @@
 */
 
 #import "YCodePreferences.h"
+#import "YCodeSyntaxHighlighter.h"
 #import "YCodeControlIcons.h"
 #import "YCodeVariablesView.h"
 #import "YCodeWindowController.h"
@@ -42,6 +43,47 @@
 #import "YCFileInspectorView.h"
 #import "YCImageInspectorView.h"
 #import "YCSoundInspectorView.h"
+
+/* Route keyboard and Edit menu removal through the navigator confirmation. */
+@interface YCodeNavigatorOutlineView : NSOutlineView
+@end
+
+@implementation YCodeNavigatorOutlineView
+- (void) delete: (id)sender
+{
+  [(YCodeProjectNavigatorController *)[self delegate] deleteItem: self];
+}
+
+- (BOOL) validateMenuItem: (NSMenuItem *)item
+{
+  if ([item action] == @selector (delete:))
+    {
+      NSMenuItem *probe = AUTORELEASE ([[NSMenuItem alloc]
+          initWithTitle: @"Remove"
+                 action: @selector (deleteItem:)
+          keyEquivalent: @""]);
+      return [(id)[self delegate] validateMenuItem: probe];
+    }
+  return YES;
+}
+
+- (void) keyDown: (NSEvent *)event
+{
+  NSString *characters = [event charactersIgnoringModifiers];
+  if ([characters length] == 1)
+    {
+      unichar key = [characters characterAtIndex: 0];
+      if (key == NSDeleteCharacter || key == NSBackspaceCharacter
+          || key == NSDeleteFunctionKey)
+        {
+          [self delete: self];
+          return;
+        }
+    }
+  [super keyDown: event];
+}
+
+@end
 
 /* Outline items have stable identity even when diagnostics have identical text
    or a group's child count changes as build output arrives. */
@@ -561,6 +603,14 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
                      name: @"YCodeBuildStatusChanged"
                    object: nil];
       [center addObserver: self
+                 selector: @selector (updateBuildStatus:)
+                     name: NSApplicationDidBecomeActiveNotification
+                   object: nil];
+      [center addObserver: self
+                 selector: @selector (updateBuildStatus:)
+                     name: NSWindowDidBecomeKeyNotification
+                   object: [self window]];
+      [center addObserver: self
                  selector: @selector (bottomPanelResized:)
                      name: NSSplitViewDidResizeSubviewsNotification
                    object: _editorSplitView];
@@ -575,6 +625,10 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
       [center addObserver: self
                  selector: @selector (issueColorsChanged:)
                      name: YCodeIssueColorsDidChangeNotification
+                   object: nil];
+      [center addObserver: self
+                 selector: @selector (updateBuildStatus:)
+                     name: @"YCodeEditorColorsDidChange"
                    object: nil];
       [center addObserver: self
                  selector: @selector (fontsChanged:)
@@ -784,6 +838,7 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
 
 - (void) dealloc
 {
+  RELEASE (_lastDebuggerActivity);
   [[NSNotificationCenter defaultCenter] removeObserver: self];
   /* Windows and their views can survive until queued AppKit events drain. */
   [_mainSplitView setDelegate: nil];
@@ -1338,15 +1393,22 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
     name = [name stringByDeletingPathExtension];
   if (![name length])
     name = @"No Project";
+  NSString *branch =
+      [YCodeGitController branchForDirectory: [_project projectDirectoryPath]];
+  if ([branch length])
+    name = [NSString stringWithFormat: @"%@ - Git: %@", name, branch];
   NSString *activity = @"Ready";
   switch ([[_project buildSystem] status])
     {
     case YCodeBuildStatusBuilding:
-      activity = @"Building";
+      activity = [[_project buildSystem] isPreparingDebugSession]
+                     ? @"Building for Debug"
+                     : @"Building";
       break;
     case YCodeBuildStatusRunning:
-      activity =
-          [[_project buildSystem] isDebugging] ? @"Debugging" : @"Running";
+      activity = [[_project buildSystem] isDebugging]
+                     ? [[[_project buildSystem] debugger] sessionDescription]
+                     : @"Running";
       break;
     case YCodeBuildStatusCleaning:
       activity = @"Cleaning";
@@ -1370,7 +1432,11 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
   NSString *time = (_hasBuildDuration || _buildStartedAt > 0)
                        ? [NSString stringWithFormat: @"%.1fs", duration]
                        : @"—";
-  NSTextView *view = [[_editorController currentDocument] textView];
+  YCodeEditorDocument *document = [_editorController currentDocument];
+  NSString *encoding = [document fileEncodingName];
+  if ([encoding length])
+    name = [NSString stringWithFormat: @"%@ - %@", name, encoding];
+  NSTextView *view = [document textView];
   if (view)
     {
       NSString *text = [view string];
@@ -1417,7 +1483,11 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
     {
       if ([[item itemIdentifier] isEqual: @"buildStatus"])
         {
-          [(NSTextField *)[item view] setStringValue: text];
+          NSTextField *field = (NSTextField *)[item view];
+          [field setTextColor:
+                     [YCodeSyntaxHighlighter
+                         plainTextColorForBackground: [field backgroundColor]]];
+          [field setStringValue: text];
           [[item view] setToolTip: text];
         }
     }
@@ -1492,7 +1562,7 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
       NSTableColumn *column = nil;
 
       _navigatorOutlineView =
-          [[NSOutlineView alloc] initWithFrame: outlineFrame];
+          [[YCodeNavigatorOutlineView alloc] initWithFrame: outlineFrame];
       [_navigatorOutlineView setAutoresizingMask: NSViewNotSizable];
       [_navigatorOutlineView setHeaderView: nil];
       [_navigatorOutlineView setGridStyleMask: NSTableViewGridNone];
@@ -1651,7 +1721,12 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
                              ? @"image"
                              : @"file";
   if ([[_editorController currentDocument] isSoundDocument])
-    identifier = @"sound";
+    {
+      identifier = @"sound";
+      // The sound preview's waveform and playback controls live in this pane.
+      if (_project && ![self isInspectorVisible])
+        [self setInspectorVisible: YES];
+    }
   [_inspectorTabView selectTabViewItemWithIdentifier: identifier];
   {
     NSEnumerator *itemEnumerator =
@@ -2089,7 +2164,8 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
             = (YCEditorRulerView *)[[document scrollView] verticalRulerView];
         [ruler setDebugger: debugger
                       file: [document filePath]
-                    active: [debugger isReady]];
+                    active: [[_project buildSystem] isDebugging] ||
+                           [debugger isReady]];
       }
   }
   [_debuggerCommandField
@@ -2105,6 +2181,12 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
                                                 tag: [button tag]]];
   }
   [_toolbar validateVisibleItems];
+  NSString *activity = [debugger sessionDescription];
+  if (![_lastDebuggerActivity isEqual: activity])
+    {
+      ASSIGN (_lastDebuggerActivity, activity);
+      [self updateBuildStatus: nil];
+    }
 }
 
 - (void) debuggerDidChange: (NSNotification *)notification
@@ -2309,7 +2391,9 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
 
 - (void) buildSystemDidStartRun: (id)buildSystem
 {
+  [self setBottomPanelVisible: YES];
   [self refreshTargetSelectors];
+  [self updateDebuggerViews];
   [_ansiDecoders removeAllObjects];
   [_bottomTabView selectTabViewItemWithIdentifier: [buildSystem isDebugging]
                                                       ? @"debugger"
@@ -2325,6 +2409,7 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
 - (void) buildSystemDidFinishRun: (id)buildSystem
 {
   [self refreshTargetSelectors];
+  [self updateDebuggerViews];
   [self appendConsoleOutput: [(YCodeBuildSystem *)buildSystem status]
                                     == YCodeBuildStatusFailed
                                 ? @"Run failed.\n"
@@ -3529,6 +3614,10 @@ YCodeScrollViewWithDocumentView (NSView *documentView)
       [field setEditable: NO];
       [field setSelectable: NO];
       [field setFont: [NSFont systemFontOfSize: 12]];
+      [field
+          setTextColor: [YCodeSyntaxHighlighter
+                           plainTextColorForBackground: [field
+                                                           backgroundColor]]];
       [field setStringValue: [self buildStatusText]];
       [field setToolTip: [self buildStatusText]];
       [item setLabel: @"Status"];

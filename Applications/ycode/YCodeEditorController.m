@@ -24,6 +24,8 @@
 
 #import "YCodePreferences.h"
 #import "YCodeEditorController.h"
+#import "YCodeProjectReplace.h"
+#import "YCodeWindowController.h"
 #import "YCodeCompilerSettings.h"
 #import "YCodeBuildSystem.h"
 #import "YCodeEditorDocument.h"
@@ -118,24 +120,208 @@
 @end
 
 @implementation YCodeEditorTabView
+- (void) dealloc
+{
+  RELEASE (_previousTabsButton);
+  RELEASE (_nextTabsButton);
+  RELEASE (_visibleTabRects);
+  [super dealloc];
+}
+
+- (NSRect) contentRect
+{
+  NSRect rect = NSInsetRect ([self bounds], 3, 3);
+  rect.size.width = MAX (0, rect.size.width);
+  rect.size.height = MAX (0, rect.size.height - 28);
+  if ([self isFlipped])
+    rect.origin.y += 28;
+  return rect;
+}
+
+- (CGFloat) widthForTab: (NSTabViewItem *)item
+{
+  return MIN (240, MAX (60, [item sizeOfLabel: NO].width + 20));
+}
+
+// Use the same tab rectangles for drawing and hit testing, independently of
+// theme layouts which may silently omit overflowing tabs.
+- (void) layoutEditorTabs
+{
+  NSArray *items = [self tabViewItems];
+  NSUInteger count = [items count];
+  NSUInteger i;
+  CGFloat total = 0;
+  NSRect bounds = [self bounds];
+  CGFloat width = MAX (0, NSWidth (bounds) - 6);
+  CGFloat y = [self isFlipped] ? NSMinY (bounds) + 2 : NSMaxY (bounds) - 28;
+  CGFloat x = NSMinX (bounds) + 3;
+  CGFloat rightEdge;
+  BOOL overflow;
+
+  if (!_previousTabsButton)
+    {
+      _previousTabsButton = [[NSButton alloc] initWithFrame: NSZeroRect];
+      [_previousTabsButton setTitle: @"◀"];
+      [_previousTabsButton setToolTip: @"Show previous file tabs"];
+      [_previousTabsButton setTarget: self];
+      [_previousTabsButton setAction: @selector (scrollTabsLeft:)];
+      [self addSubview: _previousTabsButton];
+      _nextTabsButton = [[NSButton alloc] initWithFrame: NSZeroRect];
+      [_nextTabsButton setTitle: @"▶"];
+      [_nextTabsButton setToolTip: @"Show next file tabs"];
+      [_nextTabsButton setTarget: self];
+      [_nextTabsButton setAction: @selector (scrollTabsRight:)];
+      [self addSubview: _nextTabsButton];
+      _visibleTabRects = [[NSMutableArray alloc] init];
+    }
+  for (i = 0; i < count; i++)
+    total += [self widthForTab: [items objectAtIndex: i]];
+  overflow = count > 1 && total > width;
+  [_previousTabsButton setHidden: !overflow];
+  [_nextTabsButton setHidden: !overflow];
+  if (overflow)
+    {
+      CGFloat arrowWidth = MIN (24, width / 3);
+      [_previousTabsButton setFrame: NSMakeRect (x, y, arrowWidth, 26)];
+      [_nextTabsButton
+          setFrame: NSMakeRect (x + width - arrowWidth, y, arrowWidth, 26)];
+      x += arrowWidth;
+      width -= 2 * arrowWidth;
+    }
+  else
+    _firstVisibleTab = 0;
+  rightEdge = x + width;
+  if (count == 0)
+    _firstVisibleTab = 0;
+  else if (_firstVisibleTab >= count)
+    _firstVisibleTab = count - 1;
+
+  if (_revealSelectedTab && count)
+    {
+      NSInteger selected =
+          [self indexOfTabViewItem: [self selectedTabViewItem]];
+      if (selected != NSNotFound)
+        {
+          CGFloat required = 0;
+          if ((NSUInteger)selected < _firstVisibleTab)
+            _firstVisibleTab = selected;
+          for (i = _firstVisibleTab; i <= (NSUInteger)selected; i++)
+            required
+                += MIN (width, [self widthForTab: [items objectAtIndex: i]]);
+          while (required > width && _firstVisibleTab < (NSUInteger)selected)
+            {
+              required -= MIN (
+                  width,
+                  [self widthForTab: [items objectAtIndex: _firstVisibleTab]]);
+              _firstVisibleTab++;
+            }
+        }
+    }
+  _revealSelectedTab = NO;
+  [_visibleTabRects removeAllObjects];
+  _visibleTabEnd = _firstVisibleTab;
+  for (i = 0; i < count; i++)
+    {
+      NSRect rect = NSZeroRect;
+      if (i >= _firstVisibleTab && i == _visibleTabEnd)
+        {
+          CGFloat tabWidth
+              = MIN (width, [self widthForTab: [items objectAtIndex: i]]);
+          if (tabWidth > 0 && x + tabWidth <= rightEdge)
+            {
+              rect = NSMakeRect (x, y, tabWidth, 26);
+              x += tabWidth;
+              _visibleTabEnd = i + 1;
+            }
+        }
+      [_visibleTabRects addObject: [NSValue valueWithRect: rect]];
+    }
+  [_previousTabsButton setEnabled: _firstVisibleTab > 0];
+  [_nextTabsButton setEnabled: _visibleTabEnd < count];
+}
+
+- (void) scrollTabsLeft: (id)sender
+{
+  if (_firstVisibleTab > 0)
+    _firstVisibleTab--;
+  [self setNeedsDisplay: YES];
+}
+
+- (void) scrollTabsRight: (id)sender
+{
+  if (_visibleTabEnd < [[self tabViewItems] count])
+    _firstVisibleTab++;
+  [self setNeedsDisplay: YES];
+}
+
+- (void) selectTabViewItem: (NSTabViewItem *)item
+{
+  [super selectTabViewItem: item];
+  _revealSelectedTab = YES;
+  [self setNeedsDisplay: YES];
+}
+
+- (void) resizeSubviewsWithOldSize: (NSSize)size
+{
+  [super resizeSubviewsWithOldSize: size];
+  _revealSelectedTab = YES;
+  [self setNeedsDisplay: YES];
+}
+
+- (NSTabViewItem *) tabViewItemAtPoint: (NSPoint)point
+{
+  NSUInteger i;
+  [self layoutEditorTabs];
+  for (i = 0; i < [_visibleTabRects count]; i++)
+    if (NSPointInRect (point, [[_visibleTabRects objectAtIndex: i] rectValue]))
+      return [self tabViewItemAtIndex: i];
+  return nil;
+}
+
 - (void) drawRect: (NSRect)rect
 {
-  // A theme may omit tabs that no longer fit after resizing.
-  {
-    NSEnumerator *itemEnumerator = [[self tabViewItems] objectEnumerator];
-    NSTabViewItem *item;
-    while ((item = [itemEnumerator nextObject]) != nil)
-      if ([item isKindOfClass: [YCodeEditorTabItem class]])
+  NSUInteger i;
+  [self layoutEditorTabs];
+  [[NSColor windowBackgroundColor] set];
+  NSRectFill ([self bounds]);
+  for (i = 0; i < [[self tabViewItems] count]; i++)
+    {
+      NSTabViewItem *item = [self tabViewItemAtIndex: i];
+      NSRect tabRect = [[_visibleTabRects objectAtIndex: i] rectValue];
+      BOOL selected = item == [self selectedTabViewItem];
+      BOOL closable = [item isKindOfClass: [YCodeEditorTabItem class]];
+      if (closable)
         [(YCodeEditorTabItem *)item prepareToDrawLabel];
-  }
-  [super drawRect: rect];
-  {
-    NSEnumerator *itemEnumerator = [[self tabViewItems] objectEnumerator];
-    NSTabViewItem *item;
-    while ((item = [itemEnumerator nextObject]) != nil)
-      if ([item isKindOfClass: [YCodeEditorTabItem class]])
+      if (!NSIsEmptyRect (tabRect))
+        {
+          NSRect labelRect = NSInsetRect (tabRect, 10, 4);
+          [selected ? [NSColor controlBackgroundColor] : [NSColor controlColor]
+              set];
+          NSRectFill (tabRect);
+          [[NSColor gridColor] set];
+          NSFrameRect (tabRect);
+          if (selected)
+            {
+              // Theme background colors may be identical. Keep an explicit
+              // selection marker above the label and close button.
+              NSRect indicatorRect = tabRect;
+              indicatorRect.size.height = 3;
+              if (![self isFlipped])
+                indicatorRect.origin.y = NSMaxY (tabRect) - 3;
+              [[NSColor keyboardFocusIndicatorColor] set];
+              NSRectFill (indicatorRect);
+            }
+          if (NSWidth (labelRect) > 0)
+            {
+              [NSGraphicsContext saveGraphicsState];
+              NSRectClip (labelRect);
+              [item drawLabel: YES inRect: labelRect];
+              [NSGraphicsContext restoreGraphicsState];
+            }
+        }
+      if (closable)
         [(YCodeEditorTabItem *)item updateCloseButtonVisibility];
-  }
+    }
 }
 
 - (void) removeTabViewItem: (NSTabViewItem *)item
@@ -143,6 +329,8 @@
   if ([item isKindOfClass: [YCodeEditorTabItem class]])
     [[(YCodeEditorTabItem *)item closeButton] removeFromSuperview];
   [super removeTabViewItem: item];
+  _revealSelectedTab = YES;
+  [self setNeedsDisplay: YES];
 }
 
 @end
@@ -257,6 +445,8 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
 
 - (void) dealloc
 {
+  [_renamePreview close];
+  RELEASE (_renamePreview);
   if ([_tabView delegate] == self)
     [_tabView setDelegate: nil];
   [NSObject cancelPreviousPerformRequestsWithTarget: self];
@@ -781,8 +971,21 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
 
 - (void) requestCodeMethod: (NSString *)method
 {
+  [self requestCodeMethod: method extraContext: nil];
+}
+
+- (void) requestCodeMethod: (NSString *)method extraContext: (NSDictionary *)extra
+{
   if (![self ensureLanguageServer])
     {
+      if ([method isEqual: @"textDocument/rename"])
+        {
+          [_renamePreview
+              showRenameError:
+                  [_compilerConfiguration objectForKey: @"error"]
+                      ?: @"clangd is unavailable. Check Code Intelligence Status or restart the server."];
+          return;
+        }
       if ([_compilerConfiguration objectForKey: @"error"])
         NSRunAlertPanel (@"Code Intelligence Settings", @"%@", @"OK", nil, nil,
                          [_compilerConfiguration objectForKey: @"error"]);
@@ -798,10 +1001,16 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
           @"offset", [[[_currentDocument content] copy] autorelease], @"text",
           [NSNumber numberWithUnsignedInteger: ++_definitionRequest],
           @"request", nil];
+  NSMutableDictionary *requestContext =
+      [NSMutableDictionary dictionaryWithDictionary: context];
+  if (extra)
+    [requestContext addEntriesFromDictionary: extra];
+  [requestContext setObject: [_languageServer documentVersions]
+                     forKey: @"versions"];
   [_languageServer requestMethod: method
                             path: [_currentDocument filePath]
                           offset: [_currentDocument selectedRange].location
-                         context: context];
+                         context: requestContext];
 }
 
 - (IBAction) goToDefinition: (id)sender
@@ -822,6 +1031,56 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
 - (void) findReferences: (id)sender
 {
   [self requestCodeMethod: @"textDocument/references"];
+}
+
+- (void) renameSymbol: (id)sender
+{
+  if (![self canGoToDefinition])
+    return;
+  if (!_renamePreview)
+    {
+      NSArray *windows = [_project windowControllers];
+      if (![windows count])
+        return;
+      _renamePreview = [[YCodeProjectReplace alloc]
+          initWithWindowController: [windows objectAtIndex: 0]];
+    }
+  [_renamePreview showRenameForEditor: self];
+}
+
+- (void) requestSemanticRename: (NSString *)name
+                    snapshots: (NSDictionary *)snapshots
+{
+  [self requestCodeMethod: @"textDocument/rename"
+             extraContext: [NSDictionary
+                              dictionaryWithObjectsAndKeys: name, @"newName",
+                                                           snapshots,
+                                                           @"snapshots", nil]];
+}
+
+- (void) showCodeIntelligenceStatus: (id)sender
+{
+  [self ensureLanguageServer];
+  NSString *detail = [NSString
+      stringWithFormat:
+          @"%@\nExecutable: %@\nCompilation database: %@\n%@\nExtra flags: %@",
+          [_languageServer
+              statusDescriptionForPath: [_currentDocument filePath]]
+              ?: @"Code intelligence is unavailable for this file.",
+          [YCodeLanguageServer executablePath] ?: @"Not found or disabled",
+          [_compilerConfiguration objectForKey: @"directory"]
+              ?: @"Automatic / fallback flags",
+          [_compilerConfiguration objectForKey: @"error"] ?: @"",
+          [[_compilerConfiguration objectForKey: @"flags"]
+              componentsJoinedByString: @" "]
+              ?: @""];
+  [[self codeBrowser]
+      showItems: [NSArray
+                    arrayWithObject: [NSDictionary
+                                        dictionaryWithObjectsAndKeys:
+                                            @"Code Intelligence Status",
+                                            @"title", detail, @"detail", nil]]
+          title: @"Code Intelligence Status"];
 }
 
 - (void) completeCode: (id)sender
@@ -846,12 +1105,33 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
              [[context objectForKey: @"offset"] unsignedIntegerValue]
       || ![[_currentDocument content] isEqual: [context objectForKey: @"text"]])
     return;
+  if ([[context objectForKey: @"method"] isEqual: @"textDocument/rename"])
+    {
+      if (![_renamePreview
+              acceptsRenameNamed: [context objectForKey: @"newName"]])
+        return;
+      if (error)
+        {
+          [_renamePreview showRenameError: error];
+          return;
+        }
+    }
   if (error)
     {
       NSRunAlertPanel (@"Code Intelligence", @"%@", @"OK", nil, nil, error);
       return;
     }
   NSString *method = [context objectForKey: @"method"];
+  if ([method isEqual: @"textDocument/rename"])
+    {
+      if (![_renamePreview
+              acceptsRenameNamed: [context objectForKey: @"newName"]])
+        return;
+      [_renamePreview showWorkspaceEdit: result
+                              snapshots: [context objectForKey: @"snapshots"]
+                               versions: [context objectForKey: @"versions"]];
+      return;
+    }
   if (method && ![method isEqual: @"textDocument/definition"])
     {
       [self showSemanticResult: result context: context];
@@ -1087,10 +1367,17 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
       NSDictionary *candidate;
       while ((candidate = [enumerator nextObject]))
         {
-          if (![candidate isKindOfClass: [NSDictionary class]] ||
-              [[candidate objectForKey: @"insertTextFormat"] integerValue] == 2
-              || [[candidate objectForKey: @"additionalTextEdits"] count])
+          if (![candidate isKindOfClass: [NSDictionary class]])
             continue;
+          if ([[candidate objectForKey: @"insertTextFormat"] integerValue] == 2)
+            {
+              id edit = [candidate objectForKey: @"textEdit"];
+              NSString *snippet = [edit isKindOfClass: [NSDictionary class]]
+                                      ? [edit objectForKey: @"newText"]
+                                      : [candidate objectForKey: @"insertText"];
+              if (![YCodeLanguageServer textForSnippet: snippet selection: NULL])
+                continue;
+            }
           NSString *label = [candidate objectForKey: @"label"];
           if (![label isKindOfClass: [NSString class]])
             continue;
@@ -1150,14 +1437,84 @@ NSString *const YCodeCurrentDocumentDidChangeNotification
         }
       if (![text isKindOfClass: [NSString class]])
         return;
+      NSRange selection = NSMakeRange ([text length], 0);
+      if ([[completion objectForKey: @"insertTextFormat"] integerValue] == 2)
+        {
+          text = [YCodeLanguageServer textForSnippet: text
+                                           selection: &selection];
+          if (!text)
+            return;
+        }
+      selection.location += replacement.location;
+      id additional = [completion objectForKey: @"additionalTextEdits"];
+      if (additional && ![additional isKindOfClass: [NSArray class]])
+        return;
+      if ([additional count])
+        {
+          NSString *path = [_currentDocument filePath];
+          NSMutableArray *edits = [NSMutableArray arrayWithArray: additional];
+          [edits
+              addObject: [NSDictionary
+                            dictionaryWithObjectsAndKeys:
+                                text, @"newText",
+                                [NSDictionary
+                                    dictionaryWithObjectsAndKeys:
+                                        [YCodeLanguageServer
+                                            positionForOffset: replacement
+                                                                  .location
+                                                       inText: [view string]],
+                                        @"start",
+                                        [YCodeLanguageServer
+                                            positionForOffset: NSMaxRange (
+                                                                  replacement)
+                                                       inText: [view string]],
+                                        @"end", nil],
+                                @"range", nil]];
+          NSArray *changes = [YCodeProjectReplace
+              changesForWorkspaceEdit:
+                  [NSDictionary
+                      dictionaryWithObject:
+                          [NSDictionary
+                              dictionaryWithObject: edits
+                                            forKey: [[NSURL
+                                                       fileURLWithPath: path]
+                                                       absoluteString]]
+                                    forKey: @"changes"]
+                            snapshots: [NSDictionary
+                                          dictionaryWithObject: [view string]
+                                                        forKey: path]
+                             versions: nil
+                                error: NULL];
+          if ([changes count] != 1)
+            return;
+          NSEnumerator *e = [additional objectEnumerator];
+          NSDictionary *change;
+          NSInteger delta = 0;
+          while ((change = [e nextObject]))
+            {
+              NSDictionary *range = [change objectForKey: @"range"];
+              NSUInteger start = [YCodeLanguageServer
+                  offsetForPosition: [range objectForKey: @"start"]
+                             inText: [view string]];
+              NSUInteger end = [YCodeLanguageServer
+                  offsetForPosition: [range objectForKey: @"end"]
+                             inText: [view string]];
+              if (start < replacement.location)
+                delta += (NSInteger)[[change objectForKey: @"newText"] length]
+                         - (NSInteger)(end - start);
+            }
+          selection.location
+              = (NSUInteger)((NSInteger)selection.location + delta);
+          text = [[changes objectAtIndex: 0] objectForKey: @"after"];
+          replacement = NSMakeRange (0, [[view string] length]);
+        }
       [_codeBrowser close];
       if ([view shouldChangeTextInRange: replacement replacementString: text])
         {
           [[view textStorage] replaceCharactersInRange: replacement
                                             withString: text];
           [view didChangeText];
-          [view setSelectedRange: NSMakeRange (
-                                     replacement.location + [text length], 0)];
+          [view setSelectedRange: selection];
         }
       [[view window] makeKeyAndOrderFront: nil];
       [[view window] makeFirstResponder: view];

@@ -862,7 +862,8 @@
       rect = NSIntersectionRect (rect, viewport);
       [NSGraphicsContext saveGraphicsState];
       NSRectClip (rect);
-      origin.x += [container lineFragmentPadding];
+      // Mark the end of each character column, matching the column guide.
+      origin.x += [container lineFragmentPadding] + advance;
       NSPoint start = [self convertPoint: origin fromView: textView];
       NSInteger first
           = MAX (0, (NSInteger)((NSMinX (rect) - start.x) / advance));
@@ -890,16 +891,19 @@
     {
       if (_debugGutterVisible)
         {
-          NSColor *background = [[self window] backgroundColor];
-          if (!background)
-            background = [NSColor windowBackgroundColor];
-          [[background blendedColorWithFraction: 0.1
-                                        ofColor: [NSColor whiteColor]] set];
+          // Follow the ruler's theme with a subtle blue-gray tint.
+          NSColor *tint = [NSColor colorWithCalibratedRed: 0.30
+                                                    green: 0.44
+                                                     blue: 0.60
+                                                    alpha: 1];
+          [[[NSColor controlColor] blendedColorWithFraction: 0.2
+                                                    ofColor: tint] set];
           NSRectFill (NSIntersectionRect (
               rect, NSMakeRect (0, NSMinY (rect), 22, NSHeight (rect))));
-          [[NSColor grayColor] set];
+          [tint set];
+          // Draw inside the lane so the edge also shows with rulers hidden.
           NSRectFill (NSIntersectionRect (
-              rect, NSMakeRect (22, NSMinY (rect), 1, NSHeight (rect))));
+              rect, NSMakeRect (20, NSMinY (rect), 2, NSHeight (rect))));
         }
       NSDictionary *breakpoints
           = _debugGutterVisible ? [_debugger breakpointLinesForFile: _debugFile]
