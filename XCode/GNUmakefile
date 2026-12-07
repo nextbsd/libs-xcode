@@ -31,7 +31,10 @@ XCode_HEADER_FILES = \
 GSXCBuildDatabase.h \
 PBXProject+Testing.h \
 GSXCBuildContext.h \
+GSXCColors.h \
 GSXCCommon.h \
+GSXCTask.h \
+xcsystem.h \
 NSArray+Additions.h \
 NSString+PBXAdditions.h \
 PBXBuildPhase.h \
